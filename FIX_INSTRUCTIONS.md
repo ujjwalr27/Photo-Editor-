@@ -1,0 +1,202 @@
+# Fix Instructions for ERR_NAME_NOT_RESOLVED
+
+## Problem
+The browser gets `ERR_NAME_NOT_RESOLVED` when trying to load images in the editor because MinIO generates presigned URLs with the Docker container hostname (`minio:9000`) which browsers cannot resolve.
+
+## Solution Applied
+
+### 1. Backend Fix (StorageService.java)
+Added URL replacement to convert Docker hostnames to localhost:
+```java
+presignedUrl = presignedUrl.replace("minio:9000", "localhost:9000");
+presignedUrl = presignedUrl.replace("http://minio:", "http://localhost:");
+```
+
+### 2. Docker Compose Fix
+Added `MINIO_SERVER_URL` environment variable to MinIO:
+```yaml
+environment:
+  MINIO_SERVER_URL: http://localhost:9000
+```
+
+### 3. Application Config
+Changed backend to use Docker network name internally:
+```yaml
+minio:
+  endpoint: ${MINIO_ENDPOINT:http://minio:9000}
+```
+
+### 4. Frontend Error Handling
+Added better error messages and console logging to help debug issues.
+
+### 5. CORS Configuration
+Updated CORS to allow MinIO origin and expose headers.
+
+## How to Apply the Fix
+
+### Option 1: Restart Services (Quick)
+```bash
+# Stop all services
+docker compose down
+
+# Rebuild and start
+docker compose up --build
+```
+
+### Option 2: Restart Just Backend & MinIO
+```bash
+# Restart backend to apply StorageService changes
+docker compose restart backend
+
+# Restart MinIO to apply environment variable
+docker compose restart minio
+
+# Wait a few seconds for services to be ready
+docker compose ps
+```
+
+### Option 3: Clean Restart (If issues persist)
+```bash
+# Stop everything and remove volumes
+docker compose down -v
+
+# Start fresh
+docker compose up --build
+```
+
+## Verification Steps
+
+1. **Check MinIO is accessible:**
+```bash
+curl http://localhost:9000/minio/health/live
+```
+Should return: `200 OK`
+
+2. **Check backend logs:**
+```bash
+docker compose logs backend | grep -i "presigned"
+```
+Should show URLs with `localhost:9000`, not `minio:9000`
+
+3. **Test in browser:**
+   - Upload a new image
+   - Click "Edit" button
+   - Open browser DevTools (F12) -> Network tab
+   - Look for image requests
+   - URLs should be like: `http://localhost:9000/photoeditor/...`
+
+## If Still Not Working
+
+### Check 1: MinIO Accessibility
+```bash
+# From your host machine
+curl http://localhost:9000/minio/health/live
+
+# If this fails, MinIO isn't accessible from your host
+# Check if port 9000 is actually mapped:
+docker compose ps minio
+```
+
+### Check 2: Backend Can Reach MinIO
+```bash
+# Exec into backend container
+docker compose exec backend bash
+
+# Try to reach MinIO from inside backend
+curl http://minio:9000/minio/health/live
+
+# Should succeed
+```
+
+### Check 3: Image URLs in Database
+```bash
+# Check what URLs are being stored
+docker compose exec postgres psql -U postgres -d photoeditor -c "SELECT storage_path FROM images LIMIT 5;"
+```
+
+### Check 4: Browser Console
+Open browser DevTools (F12) and check:
+- Console tab: Look for error messages
+- Network tab: Check the failing request URL
+- If URL still shows `minio:9000`, backend didn't restart properly
+
+## Alternative: Local Development Without Docker
+
+If Docker networking continues to cause issues, you can run services locally:
+
+### 1. Start Infrastructure
+```bash
+# Start only database, minio, redis
+docker compose up postgres minio redis -d
+```
+
+### 2. Run Backend Locally
+```bash
+cd backend
+./mvnw spring-boot:run
+```
+
+### 3. Run Frontend Locally
+```bash
+cd frontend
+npm install
+npm run dev
+```
+
+Now everything will use `localhost` and there won't be any DNS resolution issues.
+
+## Common Pitfalls
+
+1. **Old images in browser cache** - Hard refresh (Ctrl+Shift+R)
+2. **Backend didn't restart** - Check `docker compose ps` shows recent "Up" time
+3. **Using old presigned URLs** - They contain old hostname, reload the page
+4. **Port 9000 blocked by firewall** - Check firewall settings
+5. **Multiple MinIO instances** - Only one can bind to port 9000
+
+## Testing the Fix
+
+### Quick Test Script
+Create a file `test-minio.sh`:
+```bash
+#!/bin/bash
+
+echo "Testing MinIO connectivity..."
+
+# Test 1: MinIO health
+echo -n "1. MinIO health check: "
+curl -s -o /dev/null -w "%{http_code}" http://localhost:9000/minio/health/live
+echo ""
+
+# Test 2: Backend health
+echo -n "2. Backend health: "
+curl -s -o /dev/null -w "%{http_code}" http://localhost:8080/actuator/health
+echo ""
+
+# Test 3: Frontend
+echo -n "3. Frontend: "
+curl -s -o /dev/null -w "%{http_code}" http://localhost:5173
+echo ""
+
+echo "All should show 200"
+```
+
+Run: `chmod +x test-minio.sh && ./test-minio.sh`
+
+## Success Indicators
+
+✅ All URLs in browser show `localhost:9000`, not `minio:9000`  
+✅ Images load in the editor  
+✅ No ERR_NAME_NOT_RESOLVED errors in console  
+✅ Network tab shows successful image requests (200 OK)  
+
+## Need More Help?
+
+1. Check [TROUBLESHOOTING.md](TROUBLESHOOTING.md)
+2. Run: `docker compose logs backend minio > debug.log`
+3. Share the debug.log and browser console errors
+4. Check browser Network tab for exact failing URL
+
+---
+
+**This fix ensures that all MinIO URLs generated by the backend are accessible from your browser!**
+
